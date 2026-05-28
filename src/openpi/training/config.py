@@ -208,7 +208,6 @@ class DataConfigFactory(abc.ABC):
             repo_id=repo_id,
             asset_id=asset_id,
             norm_stats=self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), asset_id),
-            use_quantile_norm=False,
         )
 
     def _load_norm_stats(self, assets_dir: epath.Path, asset_id: str | None) -> dict[str, _transforms.NormStats] | None:
@@ -499,6 +498,91 @@ class LeRobotACOTVLABenchDataConfig(DataConfigFactory):
         object.__setattr__(ret_config, 'joint_action_shifts', self.joint_action_shifts)
         return ret_config
 
+
+
+@dataclasses.dataclass(frozen=True)
+class LerobotGo1DataConfig(DataConfigFactory):
+    """
+    Configuration for pi0/pi0.5 fine-tuning on Go1-style LeRobot datasets.
+
+    This is the non-ACOT counterpart of ``LerobotACOTGo1DataConfig``: it uses the
+    same camera/state/action naming, masks, and delta-action convention, but it
+    only produces the standard ``actions`` target.
+    """
+
+    # If true, convert the first 14 absolute joint targets to deltas relative to
+    # the current state. Non-joint dimensions and padding stay absolute/zero.
+    use_delta_joint_actions: bool = True
+
+    # If provided, will be injected into the input data if the "prompt" key is not present.
+    default_prompt: str | None = None
+
+    # Number of action dimensions to return during inference after unnormalization.
+    output_action_dim: int = 16
+
+    # Repack transforms to match the dataset keys to the expected Go1 format.
+    repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+        default=_transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "images": {
+                            "top_head": "observation.images.top_head",
+                            "hand_left": "observation.images.hand_left",
+                            "hand_right": "observation.images.hand_right",
+                        },
+                        "state": "observation.state",
+                        "actions": "action",
+                    }
+                )
+            ]
+        )
+    )
+
+    # Action keys that will be used to read the action sequence from the dataset.
+    action_sequence_keys: Sequence[str] = ("action",)
+
+    # Keep the 16-D Go1 state/action surface from the converted LeRobot data:
+    # 14 arm joints + 2 effectors. Only the first 14 joint action dimensions are
+    # converted to deltas; effector and padded dimensions stay absolute/zero.
+    state_mask: Sequence[bool] = dataclasses.field(
+        default_factory=lambda: list(_transforms.make_bool_mask(-16, 16))
+    )
+    action_mask: Sequence[bool] = dataclasses.field(
+        default_factory=lambda: list(_transforms.make_bool_mask(-16, 16))
+    )
+    delta_action_mask: Sequence[bool] = dataclasses.field(
+        default_factory=lambda: _transforms.make_bool_mask(14, -18)
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        data_transforms = _transforms.Group(
+            inputs=[
+                go1_policy.Go1Inputs(
+                    action_dim=model_config.action_dim,
+                    state_mask=np.asarray(self.state_mask),
+                    action_mask=np.asarray(self.action_mask),
+                )
+            ],
+            outputs=[go1_policy.Go1Outputs(output_dim=self.output_action_dim)],
+        )
+
+        if self.use_delta_joint_actions:
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(self.delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(self.delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=self.repack_transforms,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
+        )
 
 @dataclasses.dataclass(frozen=True)
 class LerobotACOTGo1DataConfig(DataConfigFactory):
@@ -1671,6 +1755,272 @@ _CONFIGS = [
         num_workers=48 if not os.getenv("DEBUG_MODE", default=False) == "true" else 1,
         batch_size=128 if not os.getenv("DEBUG_MODE", default=False) == "true" else 1,
         freeze_filter=acot_vla.ACOTConfig().get_freeze_filter(freeze_vision = False, freeze_llm = True, freeze_dual_ae=[False, False]),
+    ),
+    # Pi0.5 Task2 LoRA fine-tuning
+    TrainConfig(
+        name="pi05_t2_all_lora_finetune",
+        model=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LerobotGo1DataConfig(
+            repo_id="/data/ShishengChen/Lerobot/junsheng/t2",
+            assets=AssetsConfig(asset_id="junsheng_t2"),
+            base_config=DataConfig(prompt_from_task=True, use_quantile_norm=False),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "top_head": "observation.images.top_head",
+                                "hand_left": "observation.images.hand_left",
+                                "hand_right": "observation.images.hand_right",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            ),
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=2_500,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/code/AgiBot-VLA/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=30_000,
+        save_interval=2500,
+        num_workers=8,
+        batch_size=128,
+        freeze_filter=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi05_t2_1_lora_finetune",
+        model=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LerobotGo1DataConfig(
+            repo_id="/data/ShishengChen/Lerobot/junsheng/t2_1",
+            assets=AssetsConfig(asset_id="junsheng_t2"),
+            base_config=DataConfig(prompt_from_task=True, use_quantile_norm=False),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "top_head": "observation.images.top_head",
+                                "hand_left": "observation.images.hand_left",
+                                "hand_right": "observation.images.hand_right",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            ),
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/code/AgiBot-VLA/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=10_000,
+        save_interval=1000,
+        num_workers=8,
+        batch_size=128,
+        freeze_filter=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi05_t4_1_lora_finetune",
+        model=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LerobotGo1DataConfig(
+            repo_id="/data/ShishengChen/Lerobot/junsheng/t4_1",
+            assets=AssetsConfig(asset_id="junsheng_t4"),
+            base_config=DataConfig(prompt_from_task=True, use_quantile_norm=False),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "top_head": "observation.images.top_head",
+                                "hand_left": "observation.images.hand_left",
+                                "hand_right": "observation.images.hand_right",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            ),
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=5_00,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/code/AgiBot-VLA/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=10_000,
+        save_interval=1000,
+        num_workers=24,
+        batch_size=128,
+        freeze_filter=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi05_t4_lora_finetune",
+        model=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LerobotGo1DataConfig(
+            repo_id="/data/ShishengChen/Lerobot/junsheng/t4",
+            assets=AssetsConfig(asset_id="junsheng_t4"),
+            base_config=DataConfig(prompt_from_task=True, use_quantile_norm=False),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "top_head": "observation.images.top_head",
+                                "hand_left": "observation.images.hand_left",
+                                "hand_right": "observation.images.hand_right",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            ),
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=5_00,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/code/AgiBot-VLA/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=10_000,
+        save_interval=1000,
+        num_workers=24,
+        batch_size=256,
+        freeze_filter=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi05_t4_2_lora_finetune",
+        model=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LerobotGo1DataConfig(
+            repo_id="/data/ShishengChen/Lerobot/junsheng/t4_2",
+            assets=AssetsConfig(asset_id="junsheng_t4_2"),
+            base_config=DataConfig(prompt_from_task=True, use_quantile_norm=False),
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "images": {
+                                "top_head": "observation.images.top_head",
+                                "hand_left": "observation.images.hand_left",
+                                "hand_right": "observation.images.hand_right",
+                            },
+                            "state": "observation.state",
+                            "actions": "action",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            ),
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=5_00,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "/code/AgiBot-VLA/checkpoints/pi05_base/params"
+        ),
+        num_train_steps=10_000,
+        save_interval=1000,
+        num_workers=24,
+        batch_size=128,
+        freeze_filter=pi0.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
     ),
     # go1 configs
     TrainConfig(

@@ -8,7 +8,6 @@ to the config assets directory.
 import numpy as np
 import tqdm
 import tyro
-import random
 import openpi.models.model as _model
 import openpi.shared.normalize as normalize
 import openpi.training.config as _config
@@ -52,7 +51,7 @@ def create_torch_dataloader(
         dataset,
         local_batch_size=batch_size,
         num_workers=8,
-        shuffle=True,
+        shuffle=shuffle,
         num_batches=num_batches,
     )
     return data_loader, num_batches
@@ -86,7 +85,7 @@ def create_rlds_dataloader(
     return data_loader, num_batches
 
 
-def main(config_name: str, max_frames: int | None = None):
+def main(config_name: str, max_frames: int | None = None, sample_ratio: float = 1.0):
     config = _config.get_config(config_name)
     data_config = config.data.create(config.assets_dirs, config.model)
 
@@ -99,11 +98,14 @@ def main(config_name: str, max_frames: int | None = None):
             data_config, config.batch_size, config.model, max_frames
         )
 
-    keys = ["state", "actions", "coarse_actions"]
+    keys = ("state", "actions", "coarse_actions")
     stats = {key: normalize.RunningStats() for key in keys}
 
-    sample_ratio = 0.1
+    if not 0 < sample_ratio <= 1:
+        raise ValueError(f"sample_ratio must be in (0, 1], got {sample_ratio}.")
     max_batches = int(num_batches * sample_ratio)
+    if max_batches < 1:
+        max_batches = 1
 
     data_iter = iter(data_loader)
     pbar = tqdm.tqdm(total=max_batches, desc="Computing stats")
@@ -118,7 +120,9 @@ def main(config_name: str, max_frames: int | None = None):
             continue
 
         for key in keys:
-            values = np.asarray(batch[key][0])
+            if key not in batch:
+                continue
+            values = np.asarray(batch[key])
             stats[key].update(values.reshape(-1, values.shape[-1]))
 
         pbar.update(1)
@@ -126,9 +130,17 @@ def main(config_name: str, max_frames: int | None = None):
 
     pbar.close()
 
-    norm_stats = {key: stats.get_statistics() for key, stats in stats.items()}
+    norm_stats = {}
+    for key, running_stats in stats.items():
+        try:
+            norm_stats[key] = running_stats.get_statistics()
+        except ValueError:
+            pass
 
-    output_path = "./"
+    if isinstance(data_config.asset_id, list):
+        output_path = config.assets_dirs
+    else:
+        output_path = config.assets_dirs / data_config.asset_id if data_config.asset_id else config.assets_dirs
     print(f"Writing stats to: {output_path}")
     normalize.save(output_path, norm_stats)
 
